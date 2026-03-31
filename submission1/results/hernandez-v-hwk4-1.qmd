@@ -1,0 +1,358 @@
+---
+title: "Homework 4: Hospital Cost Report Analysis"
+author: "Valerie Hernandez"
+course: "ECON470"
+format:
+  pdf:
+    toc: false
+    number-sections: true
+    colorlinks: true
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+```{python}
+#| include: false
+from pathlib import Path
+import warnings
+import numpy as np
+import pandas as pd
+import matplotlib
+import matplotlib.pyplot as plt
+import matplotlib.ticker as mticker
+import seaborn as sns
+import statsmodels.formula.api as smf
+import statsmodels.api as sm
+from linearmodels.iv import IV2SLS
+from matplotlib.lines import Line2D
+
+warnings.filterwarnings("ignore")
+matplotlib.rcParams.update({"figure.dpi": 150, "font.size": 11})
+
+DATA_PATH   = Path.home() / "Documents" / "econ470" / "data" / "output" / "HCRIS_Data.txt"
+RESULTS_DIR = Path.home() / "Documents" / "econ470" / "homework4" / "submission1" / "results"
+RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+
+hcris = pd.read_csv(DATA_PATH, sep="\t", low_memory=False)
+hcris = hcris[hcris["year"].between(2009, 2019)].copy()
+```
+
+# Summarize the Data
+
+## Question 1
+**From 2009-2019, how many hospitals filed more than one report in the same year?**
+```{python}
+multi_filers = (
+    hcris[hcris["source"] != "unique reports"]
+    .groupby("year")["provider_number"]
+    .nunique()
+    .reset_index()
+    .rename(columns={"provider_number": "n_hospitals"})
+)
+
+fig, ax = plt.subplots(figsize=(9, 5))
+ax.plot(multi_filers["year"], multi_filers["n_hospitals"],
+        marker="o", linewidth=2, color="#2563eb")
+ax.set_title("Hospitals Filing More Than One Report in the Same Year\n(2009–2019)",
+             fontsize=13, fontweight="bold")
+ax.set_xlabel("Year")
+ax.set_ylabel("Number of Hospitals")
+ax.xaxis.set_major_locator(mticker.MultipleLocator(1))
+ax.yaxis.set_major_formatter(mticker.FuncFormatter(lambda x, _: f"{int(x):,}"))
+ax.grid(axis="y", linestyle="--", alpha=0.5)
+sns.despine(ax=ax)
+plt.tight_layout()
+plt.show()
+```
+
+## Question 2
+**After removing/combining multiple reports, how many unique hospital IDs exist in the data?**
+```{python}
+n_unique = hcris["provider_number"].nunique()
+print(f"Unique Medicare provider numbers (2009-2019): {n_unique:,}")
+```
+
+## Question 3
+**Distribution of total charges by year (2009-2019)**
+```{python}
+charges = hcris[["year", "tot_charges"]].dropna()
+charges = charges[charges["tot_charges"] > 0]
+p99 = charges["tot_charges"].quantile(0.99)
+charges_plot = charges[charges["tot_charges"] <= p99].copy()
+charges_plot["charges_millions"] = charges_plot["tot_charges"] / 1e6
+
+fig, ax = plt.subplots(figsize=(13, 6))
+sns.violinplot(
+    data=charges_plot, x="year", y="charges_millions",
+    palette="Blues", inner="quartile", cut=0, ax=ax
+)
+ax.set_title("Distribution of Total Charges by Year (2009–2019)\n"
+             "(capped at 99th percentile; values in millions USD)",
+             fontsize=13, fontweight="bold")
+ax.set_xlabel("Year")
+ax.set_ylabel("Total Charges ($ millions)")
+ax.yaxis.set_major_formatter(mticker.FuncFormatter(lambda x, _: f"${x:,.0f}M"))
+sns.despine(ax=ax)
+plt.tight_layout()
+plt.show()
+```
+
+## Question 4
+**Distribution of estimated prices by year (2009-2019)**
+```{python}
+df_price = hcris.copy()
+df_price["discount_factor"] = (
+    1 - df_price["tot_discounts"] / df_price["tot_charges"]
+)
+df_price["price_num"] = (
+    (df_price["ip_charges"] +
+     df_price["icu_charges"] +
+     df_price["ancillary_charges"])
+    * df_price["discount_factor"]
+    - df_price["tot_mcare_payment"]
+)
+df_price["price_denom"] = (
+    df_price["tot_discharges"] - df_price["mcare_discharges"]
+)
+df_price["price"] = df_price["price_num"] / df_price["price_denom"]
+df_price = df_price[df_price["price_denom"] > 0]
+df_price = df_price[df_price["price"] > 0]
+df_price = df_price.dropna(subset=["price"])
+p01 = df_price["price"].quantile(0.01)
+p99 = df_price["price"].quantile(0.99)
+df_price = df_price[(df_price["price"] >= p01) & (df_price["price"] <= p99)]
+
+fig, ax = plt.subplots(figsize=(13, 6))
+sns.violinplot(
+    data=df_price, x="year", y="price",
+    palette="Greens", inner="quartile", cut=0, ax=ax
+)
+ax.set_title("Distribution of Estimated Hospital Prices by Year (2009–2019)\n"
+             "(winsorized at 1st–99th percentile; negative prices removed)",
+             fontsize=13, fontweight="bold")
+ax.set_xlabel("Year")
+ax.set_ylabel("Estimated Price ($ per non-Medicare discharge)")
+ax.yaxis.set_major_formatter(mticker.FuncFormatter(lambda x, _: f"${x:,.0f}"))
+sns.despine(ax=ax)
+plt.tight_layout()
+plt.show()
+```
+
+## Question 5
+**Share of hospitals penalized under HRRP/VBP (2012-2019)**
+```{python}
+pen = hcris[hcris["year"].between(2012, 2019)].copy()
+pen["hrrp_pen"]  = pd.to_numeric(pen["hrrp_payment"],  errors="coerce").fillna(0) > 0
+pen["hvbp_pen"]  = pd.to_numeric(pen["hvbp_payment"],  errors="coerce").fillna(0) < 0
+pen["penalized"] = pen["hrrp_pen"] | pen["hvbp_pen"]
+
+pen_share = (
+    pen.groupby("year")
+    .agg(n_penalized=("penalized", "sum"),
+         n_total=("penalized", "count"))
+    .assign(share_penalized=lambda d: d["n_penalized"] / d["n_total"])
+    .reset_index()
+)
+
+fig, ax = plt.subplots(figsize=(9, 5))
+ax.plot(pen_share["year"], pen_share["share_penalized"] * 100,
+        marker="o", linewidth=2, color="#dc2626")
+ax.fill_between(pen_share["year"], pen_share["share_penalized"] * 100,
+                alpha=0.15, color="#dc2626")
+ax.set_title("Share of Hospitals Penalized Under HRRP/VBP (2012–2019)",
+             fontsize=13, fontweight="bold")
+ax.set_xlabel("Year")
+ax.set_ylabel("Share Penalized (%)")
+ax.xaxis.set_major_locator(mticker.MultipleLocator(1))
+ax.yaxis.set_major_formatter(mticker.FuncFormatter(lambda x, _: f"{x:.0f}%"))
+ax.grid(axis="y", linestyle="--", alpha=0.5)
+sns.despine(ax=ax)
+plt.tight_layout()
+plt.show()
+```
+
+# Estimate ATEs
+```{python}
+#| include: false
+# Build cross-sectional dataset
+price_years = df_price[df_price["year"].isin([2011, 2014])][
+    ["provider_number", "year", "price"]
+].copy()
+
+price_wide = price_years.pivot(index="provider_number",
+                                columns="year",
+                                values="price").reset_index()
+price_wide.columns = ["provider_number", "price_2011", "price_2014"]
+price_wide["price_change"] = price_wide["price_2014"] - price_wide["price_2011"]
+
+pen_2012 = hcris[hcris["year"] == 2012][
+    ["provider_number", "hrrp_payment", "hvbp_payment"]
+].copy()
+pen_2012["hrrp_payment"] = pd.to_numeric(pen_2012["hrrp_payment"], errors="coerce").fillna(0)
+pen_2012["hvbp_payment"] = pd.to_numeric(pen_2012["hvbp_payment"], errors="coerce").fillna(0)
+pen_2012["net_penalty_amt"] = pen_2012["hrrp_payment"] - pen_2012["hvbp_payment"]
+pen_2012["net_penalty"]     = (pen_2012["net_penalty_amt"] > 0).astype(int)
+
+pre = hcris[hcris["year"].between(2009, 2011)].copy()
+pre["mcare_discharges"] = pd.to_numeric(pre["mcare_discharges"], errors="coerce")
+pre["mcaid_discharges"] = pd.to_numeric(pre["mcaid_discharges"], errors="coerce")
+pre["beds"]             = pd.to_numeric(pre["beds"],             errors="coerce")
+
+pre_avg = (
+    pre.groupby("provider_number")
+    .agg(
+        avg_mcare_dis=("mcare_discharges", "mean"),
+        avg_mcaid_dis=("mcaid_discharges", "mean"),
+        avg_beds=("beds", "mean"),
+    )
+    .reset_index()
+)
+
+cs = (
+    price_wide
+    .merge(pen_2012[["provider_number", "net_penalty", "net_penalty_amt"]],
+           on="provider_number", how="inner")
+    .merge(pre_avg, on="provider_number", how="left")
+    .dropna(subset=["price_change", "net_penalty"])
+)
+
+p01_c = cs["price_change"].quantile(0.01)
+p99_c = cs["price_change"].quantile(0.99)
+cs = cs[(cs["price_change"] >= p01_c) & (cs["price_change"] <= p99_c)]
+
+def fmt_coef(coef, se, pval):
+    stars = "***" if pval < 0.01 else "**" if pval < 0.05 else "*" if pval < 0.10 else ""
+    if abs(coef) < 0.01 and coef != 0:
+        return f"{coef:.2e}{stars}\n({se:.2e})"
+    return f"{coef:,.3f}{stars}\n({se:,.3f})"
+
+def make_ols_table(results_list, spec_names):
+    rows = []
+    for res in results_list:
+        row = {}
+        for vname in res.params.index:
+            row[vname] = fmt_coef(res.params[vname], res.bse[vname], res.pvalues[vname])
+        row["N"]  = f"{int(res.nobs):,}"
+        row["R²"] = f"{res.rsquared:.3f}"
+        rows.append(row)
+    return pd.DataFrame(rows, index=spec_names).T
+
+def make_iv_table(iv_results, spec_names):
+    rows = []
+    for res in iv_results:
+        row = {}
+        for v in res.params.index:
+            row[v] = fmt_coef(res.params[v], res.std_errors[v], res.pvalues[v])
+        row["N"]  = f"{res.nobs:,}"
+        row["R²"] = f"{res.rsquared:.3f}"
+        rows.append(row)
+    return pd.DataFrame(rows, index=spec_names).T
+
+specs = [
+    ("avg_mcare_dis", []),
+    ("avg_mcare_dis + avg_beds", ["avg_beds"]),
+    ("avg_mcare_dis + avg_beds + avg_mcaid_dis", ["avg_beds", "avg_mcaid_dis"]),
+]
+spec_names = ["Baseline", "Baseline + Beds", "Baseline + Beds + Medicaid Dis."]
+
+fs_list, rf_list, iv_list = [], [], []
+for instr_formula, extra_cols in specs:
+    req = ["price_change", "net_penalty", "avg_mcare_dis"] + extra_cols
+    d = cs.dropna(subset=req).copy()
+    fs_list.append(smf.ols(f"net_penalty ~ {instr_formula}", data=d).fit())
+    rf_list.append(smf.ols(f"price_change ~ {instr_formula}", data=d).fit())
+    exog = sm.add_constant(d[extra_cols]) if extra_cols else pd.DataFrame(
+        {"const": np.ones(len(d))}, index=d.index)
+    iv_res = IV2SLS(
+        dependent=d["price_change"],
+        exog=exog,
+        endog=d[["net_penalty"]],
+        instruments=d[["avg_mcare_dis"]],
+    ).fit(cov_type="unadjusted")
+    iv_list.append(iv_res)
+```
+
+## Question 6
+**OLS estimates of the effect of net penalties on price changes**
+```{python}
+cs_ols = cs.dropna(subset=["net_penalty", "price_change"])
+ols1 = smf.ols("price_change ~ net_penalty", data=cs_ols).fit()
+ols2 = smf.ols("price_change ~ net_penalty + avg_beds",
+                data=cs_ols.dropna(subset=["avg_beds"])).fit()
+ols3 = smf.ols("price_change ~ net_penalty + avg_beds + avg_mcaid_dis",
+                data=cs_ols.dropna(subset=["avg_beds","avg_mcaid_dis"])).fit()
+
+ols_table = make_ols_table(
+    [ols1, ols2, ols3],
+    ["Baseline", "Baseline + Beds", "Baseline + Beds + Medicaid Dis."]
+)
+print(ols_table.to_string())
+```
+
+Penalized hospitals see price changes roughly $270–280 higher than non-penalized hospitals, and this effect remains stable across all three specifications. However, the low R² values suggest penalties alone do not completely explain the variation in price changes.
+
+## Question 7
+**Scatterplot of net penalty against pre-2012 Medicare discharges**
+```{python}
+scatter_data = cs.dropna(subset=["avg_mcare_dis", "net_penalty"]).copy()
+p99_dis = scatter_data["avg_mcare_dis"].quantile(0.99)
+scatter_data = scatter_data[scatter_data["avg_mcare_dis"] <= p99_dis]
+
+fig, ax = plt.subplots(figsize=(9, 6))
+np.random.seed(42)
+jitter = np.random.uniform(-0.05, 0.05, size=len(scatter_data))
+colors = scatter_data["net_penalty"].map({1: "#dc2626", 0: "#2563eb"})
+ax.scatter(scatter_data["avg_mcare_dis"],
+           scatter_data["net_penalty"] + jitter,
+           c=colors, alpha=0.4, s=20)
+ax.set_title("Net Penalty in 2012 vs Pre-2012 Average Medicare Discharges",
+             fontsize=13, fontweight="bold")
+ax.set_xlabel("Avg. Medicare Discharges (2009–2011)")
+ax.set_ylabel("Net Penalty in 2012 (1 = Penalized)")
+ax.set_yticks([0, 1])
+ax.set_yticklabels(["Not Penalized", "Penalized"])
+legend_elements = [
+    Line2D([0], [0], marker='o', color='w', markerfacecolor='#dc2626',
+           markersize=8, label='Penalized'),
+    Line2D([0], [0], marker='o', color='w', markerfacecolor='#2563eb',
+           markersize=8, label='Not Penalized'),
+]
+ax.legend(handles=legend_elements)
+ax.xaxis.set_major_formatter(mticker.FuncFormatter(lambda x, _: f"{x:,.0f}"))
+sns.despine(ax=ax)
+plt.tight_layout()
+plt.show()
+```
+
+## Question 8
+**First stage and reduced-form results**
+```{python}
+fs_table = make_ols_table(fs_list, spec_names)
+print("First Stage Results:")
+print(fs_table.to_string())
+
+rf_table = make_ols_table(rf_list, spec_names)
+print("\nReduced Form Results:")
+print(rf_table.to_string())
+```
+
+Pre-2012 Medicare discharges show a very weak relationship with penalty status, as indicated by near-zero first stage R² values.
+
+## Question 9
+**IV (2SLS) estimates of the effect of net penalties on price changes**
+```{python}
+iv_table = make_iv_table(iv_list, spec_names)
+print(iv_table.to_string())
+```
+
+The IV estimates are large with negative R² values,  which could indicate that pre-2012 Medicare discharges is a weak instrument for penalty status.
+
+## Question 10
+**Local ATE explanation**
+
+The LATE captures the penalty effect only for hospitals whose penalty status was driven by their Medicare discharge volume, which may be skewed toward larger, higher-volume hospitals. Meaning, this local effect may not generalize to smaller hospitals.
+
+*GitHub: All code for this analysis is available at https://github.com/valerie-hdz/homework4*
+
+*\* p<0.10, \*\* p<0.05, \*\*\* p<0.01*
